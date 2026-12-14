@@ -143,8 +143,11 @@ func getDeviceName(_ deviceID: AudioDeviceID) -> String? {
     guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, bufferPtr) == noErr else {
         return nil
     }
-    let cfStr = Unmanaged<CFString>.fromOpaque(bufferPtr.load(as: UnsafeRawPointer.self))
-    return cfStr.takeUnretainedValue() as String
+    guard let rawPtr = bufferPtr.load(as: UnsafeRawPointer?.self) else {
+        return nil
+    }
+    let cfStr = Unmanaged<CFString>.fromOpaque(rawPtr)
+    return cfStr.takeRetainedValue() as String
 }
 
 func getTransportType(_ deviceID: AudioDeviceID) -> UInt32? {
@@ -625,7 +628,7 @@ if lockFD < 0 {
 // The HAL delivers notifications on the main CFRunLoop by default, but dispatchMain()
 // never runs it, so the daemon's device/stream info goes stale after a while and
 // it enforces against an outdated device list. NULL tells the HAL to use its own thread.
-var halRunLoop: CFRunLoop? = nil
+var halRunLoop: UnsafeMutableRawPointer? = nil
 var halRunLoopAddress = AudioObjectPropertyAddress(
     mSelector: kAudioHardwarePropertyRunLoop,
     mScope: kAudioObjectPropertyScopeGlobal,
@@ -633,7 +636,7 @@ var halRunLoopAddress = AudioObjectPropertyAddress(
 )
 AudioObjectSetPropertyData(
     AudioObjectID(kAudioObjectSystemObject), &halRunLoopAddress, 0, nil,
-    UInt32(MemoryLayout<CFRunLoop?>.size), &halRunLoop
+    UInt32(MemoryLayout<UnsafeMutableRawPointer?>.size), &halRunLoop
 )
 
 setupSignalHandlers()
