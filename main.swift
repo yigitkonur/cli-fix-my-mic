@@ -84,6 +84,33 @@ func clearPause() {
     try? FileManager.default.removeItem(atPath: pauseFile)
 }
 
+// MARK: - Preferred Input Configuration
+
+private let preferredInputFile: String = {
+    "\(pauseDir)/preferred-input"
+}()
+
+func readPreferredInputs() -> [String] {
+    guard let content = try? String(contentsOfFile: preferredInputFile, encoding: .utf8) else {
+        return []
+    }
+    return content
+        .components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+}
+
+func writePreferredInputs(_ names: [String]) {
+    try? FileManager.default.createDirectory(atPath: pauseDir, withIntermediateDirectories: true)
+    let cleaned = names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    if cleaned.isEmpty {
+        try? FileManager.default.removeItem(atPath: preferredInputFile)
+    } else {
+        try? (cleaned.joined(separator: "\n") + "\n")
+            .write(toFile: preferredInputFile, atomically: true, encoding: .utf8)
+    }
+}
+
 // MARK: - Mode Configuration
 
 enum GuardMode: String {
@@ -224,14 +251,31 @@ func transportName(_ type: UInt32) -> String {
 
 // MARK: - Device Discovery
 
-func findBuiltInInputDevice() -> AudioDeviceID? {
-    for deviceID in getAllInputDevices() {
+func findBuiltInInputDevice(in devices: [AudioDeviceID]? = nil) -> AudioDeviceID? {
+    for deviceID in (devices ?? getAllInputDevices()) {
         if let transport = getTransportType(deviceID),
            transport == kAudioDeviceTransportTypeBuiltIn {
             return deviceID
         }
     }
     return nil
+}
+
+func findPreferredInputDevice(in devices: [AudioDeviceID], preferences: [String]) -> AudioDeviceID? {
+    for pattern in preferences {
+        if let match = devices.first(where: {
+            guard let name = getDeviceName($0) else { return false }
+            return name.localizedCaseInsensitiveContains(pattern)
+        }) {
+            return match
+        }
+    }
+    return nil
+}
+
+func isDevicePreferred(_ deviceID: AudioDeviceID, preferences: [String]) -> Bool {
+    guard !preferences.isEmpty, let name = getDeviceName(deviceID) else { return false }
+    return preferences.contains { name.localizedCaseInsensitiveContains($0) }
 }
 
 func shouldBlockAsInput(_ transport: UInt32) -> Bool {
@@ -245,9 +289,31 @@ func shouldBlockAsInput(_ transport: UInt32) -> Bool {
     }
 }
 
+func isDeviceBlocked(_ deviceID: AudioDeviceID, preferences: [String]) -> Bool {
+    if isDevicePreferred(deviceID, preferences: preferences) {
+        return false
+    }
+    guard let transport = getTransportType(deviceID) else { return false }
+    if !preferences.isEmpty {
+        return transport != kAudioDeviceTransportTypeBuiltIn
+    }
+    return shouldBlockAsInput(transport)
+}
+
+func deviceStatusTag(_ deviceID: AudioDeviceID, preferences: [String], uppercase: Bool) -> String {
+    if isDevicePreferred(deviceID, preferences: preferences) {
+        return uppercase ? " [PREFERRED]" : " [preferred]"
+    }
+    if isDeviceBlocked(deviceID, preferences: preferences) {
+        return uppercase ? " [BLOCKED]" : " [blocked]"
+    }
+    return ""
+}
+
 // MARK: - Enforcement Logic
 
 private var isStabilizing = false
+private var stabilizationGeneration: UInt64 = 0
 private let stabilizationTicks = 10
 private let stabilizationInterval: TimeInterval = 0.5
 private var lastStabilizationEnd: Date? = nil
@@ -260,6 +326,41 @@ func enforceBuiltInInput() -> Bool {
         return false
     }
 
+    let preferences = readPreferredInputs()
+    let inputDevices = getAllInputDevices()
+
+    if !preferences.isEmpty {
+        let target: AudioDeviceID
+        let targetKind: String
+        if let preferred = findPreferredInputDevice(in: inputDevices, preferences: preferences) {
+            target = preferred
+            targetKind = "preferred"
+        } else if let builtIn = findBuiltInInputDevice(in: inputDevices) {
+            target = builtIn
+            targetKind = "built-in"
+        } else {
+            logError("No preferred or built-in input device found — cannot enforce")
+            return false
+        }
+
+        guard let currentID = getDefaultInputDeviceID(), currentID != target else {
+            return false
+        }
+
+        let currentName = getDeviceName(currentID) ?? "?"
+        let targetName = getDeviceName(target) ?? "?"
+        let currentTransport = getTransportType(currentID).map { transportName($0) } ?? "?"
+        log("Enforcing \(targetKind) input: \"\(currentName)\" (\(currentTransport)) -> \"\(targetName)\"")
+
+        if setDefaultInputDevice(target) {
+            log("Forced input to: \"\(targetName)\"")
+            return true
+        } else {
+            logError("Failed to set input to \"\(targetName)\"")
+            return false
+        }
+    }
+
     guard let currentID = getDefaultInputDeviceID(),
           let transport = getTransportType(currentID) else {
         return false
@@ -270,7 +371,7 @@ func enforceBuiltInInput() -> Bool {
     let currentName = getDeviceName(currentID) ?? "?"
     log("Blocked input detected: \"\(currentName)\" (\(transportName(transport)))")
 
-    guard let builtIn = findBuiltInInputDevice() else {
+    guard let builtIn = findBuiltInInputDevice(in: inputDevices) else {
         logError("No built-in input device found — cannot enforce")
         return false
     }
@@ -287,7 +388,11 @@ func enforceBuiltInInput() -> Bool {
     }
 }
 
-func stabilize() {
+func stabilize(forceRestart: Bool = false) {
+    if forceRestart {
+        isStabilizing = false
+        lastStabilizationEnd = nil
+    }
     guard !isStabilizing else { return }
 
     // Smart mode: if a new stabilization triggers within 10s of the last one ending,
@@ -303,11 +408,14 @@ func stabilize() {
     }
 
     isStabilizing = true
+    stabilizationGeneration &+= 1
+    let gen = stabilizationGeneration
 
     var remaining = stabilizationTicks
     var didEnforce = false
 
     func tick() {
+        guard gen == stabilizationGeneration else { return }
         if enforceBuiltInInput() { didEnforce = true }
         remaining -= 1
         if remaining > 0 {
@@ -389,13 +497,11 @@ func setupSignalHandlers() {
     signal(SIGTERM, shutdownHandler)
     signal(SIGINT, shutdownHandler)
 
-    // SIGUSR1: poke from `mic-guard resume` to re-check immediately
+    // SIGUSR1: poke from `mic-guard resume` / `mic-guard prefer` to re-check immediately
     let pokeHandler: @convention(c) (Int32) -> Void = { _ in
         DispatchQueue.main.async {
             log("Received SIGUSR1 — re-checking enforcement")
-            isStabilizing = false  // allow a fresh stabilization cycle
-            lastStabilizationEnd = nil  // prevent false smart detection on resume
-            stabilize()
+            stabilize(forceRestart: true)
         }
     }
     signal(SIGUSR1, pokeHandler)
@@ -408,6 +514,11 @@ func printDiagnostics() {
 
     let mode = readMode()
     log("Mode: \(modeName(mode))")
+
+    let preferences = readPreferredInputs()
+    if !preferences.isEmpty {
+        log("Preferred inputs (fallback built-in only): \(preferences.joined(separator: " -> "))")
+    }
 
     if let builtIn = findBuiltInInputDevice(), let name = getDeviceName(builtIn) {
         log("Built-in input device: \"\(name)\" (id: \(builtIn))")
@@ -436,9 +547,9 @@ func printDiagnostics() {
     for deviceID in getAllInputDevices() {
         let name = getDeviceName(deviceID) ?? "?"
         let transport = getTransportType(deviceID).map { transportName($0) } ?? "?"
-        let blocked = getTransportType(deviceID).map { shouldBlockAsInput($0) ? " [BLOCKED]" : "" } ?? ""
+        let tag = deviceStatusTag(deviceID, preferences: preferences, uppercase: true)
         let isDefault = deviceID == getDefaultInputDeviceID() ? " [DEFAULT]" : ""
-        log("  \(deviceID): \"\(name)\" (\(transport))\(blocked)\(isDefault)")
+        log("  \(deviceID): \"\(name)\" (\(transport))\(tag)\(isDefault)")
     }
 }
 
@@ -472,16 +583,40 @@ func runPauseCommand(args: [String]) -> Never {
     exit(0)
 }
 
-func runResumeCommand() -> Never {
-    clearPause()
-
-    // Poke the running daemon to re-check immediately by sending SIGUSR1.
-    // Get the daemon PID from launchctl (most reliable source).
+func pokeDaemon() {
     if let pid = getDaemonPID() {
         kill(pid, SIGUSR1)
     }
+}
+
+func runResumeCommand() -> Never {
+    clearPause()
+    pokeDaemon()
 
     printCLI("mic-guard resumed. Bluetooth mic input is blocked.")
+    exit(0)
+}
+
+func runPreferCommand(args: [String]) -> Never {
+    let inputs = Array(args.dropFirst(2))
+    if inputs.isEmpty {
+        let current = readPreferredInputs()
+        if current.isEmpty {
+            printCLI("Preferred inputs: none (built-in fallback, USB allowed)")
+        } else {
+            printCLI("Preferred inputs: \(current.joined(separator: " -> ")) (built-in fallback only)")
+        }
+        exit(0)
+    }
+    if inputs == ["--clear"] || inputs == ["clear"] || inputs == ["none"] {
+        writePreferredInputs([])
+        pokeDaemon()
+        printCLI("Cleared preferred inputs. Reverted to default built-in guard.")
+        exit(0)
+    }
+    writePreferredInputs(inputs)
+    pokeDaemon()
+    printCLI("Preferred inputs set: \(inputs.joined(separator: " -> ")) (falls back to built-in mic only)")
     exit(0)
 }
 
@@ -534,10 +669,15 @@ func runStatusCommand() -> Never {
     let mode = readMode()
     printCLI("Mode:    \(modeName(mode))")
 
+    let preferences = readPreferredInputs()
+    if !preferences.isEmpty {
+        printCLI("Prefer:  \(preferences.joined(separator: " -> ")) (else built-in only)")
+    }
+
     // Pause state
     switch readPauseState() {
     case .active:
-        printCLI("Guard:   active (Bluetooth mic blocked)")
+        printCLI("Guard:   active (\(preferences.isEmpty ? "Bluetooth mic blocked" : "preferred or built-in mic only"))")
     case .pausedIndefinitely:
         printCLI("Guard:   PAUSED (Bluetooth mic allowed)")
     case .pausedUntil(let date):
@@ -559,9 +699,9 @@ func runStatusCommand() -> Never {
     for deviceID in getAllInputDevices() {
         let name = getDeviceName(deviceID) ?? "?"
         let transport = getTransportType(deviceID).map { transportName($0) } ?? "?"
-        let blocked = getTransportType(deviceID).map { shouldBlockAsInput($0) ? " [blocked]" : "" } ?? ""
+        let tag = deviceStatusTag(deviceID, preferences: preferences, uppercase: false)
         let isDefault = deviceID == getDefaultInputDeviceID() ? " *" : ""
-        printCLI("  \(name) (\(transport))\(blocked)\(isDefault)")
+        printCLI("  \(name) (\(transport))\(tag)\(isDefault)")
     }
 
     exit(0)
@@ -579,12 +719,14 @@ func printUsage() -> Never {
     mic-guard — keep your Mac's built-in mic as the default input
 
     Usage:
-      mic-guard              Run as daemon (used by launchd)
-      mic-guard pause        Pause enforcement — allow Bluetooth mic
-      mic-guard pause <min>  Pause for N minutes, then auto-resume
-      mic-guard resume       Resume enforcement — block Bluetooth mic
-      mic-guard status       Show current state, mode, and audio devices
-      mic-guard help         Show this help
+      mic-guard                 Run as daemon (used by launchd)
+      mic-guard pause           Pause enforcement — allow Bluetooth mic
+      mic-guard pause <min>     Pause for N minutes, then auto-resume
+      mic-guard resume          Resume enforcement — block Bluetooth mic
+      mic-guard prefer <name>   Prefer matching mic(s), else built-in mic only
+      mic-guard prefer --clear  Clear preferred mics (default built-in guard)
+      mic-guard status          Show current state, mode, and audio devices
+      mic-guard help            Show this help
 
     Modes (set during install):
       strict                 Always block Bluetooth mic input
@@ -601,6 +743,7 @@ if args.count > 1 {
     switch args[1] {
     case "pause":   runPauseCommand(args: args)
     case "resume":  runResumeCommand()
+    case "prefer":  runPreferCommand(args: args)
     case "status":  runStatusCommand()
     case "help", "--help", "-h": printUsage()
     default:
